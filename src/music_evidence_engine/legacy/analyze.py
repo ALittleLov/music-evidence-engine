@@ -1841,6 +1841,85 @@ def _instrumental_ranges(mono, sr, block_sec=4.0, min_sec=8.0, delta_db=35.0,
 # ---------------------------------------------------------------------------
 # 歌词听写(可选组件)
 # ---------------------------------------------------------------------------
+_WHISPER_CACHE_PREFERENCE = ("large-v3-turbo", "large-v3", "large-v2", "large",
+                             "medium", "small", "base", "tiny")
+
+
+def _whisper_cache_size(dir_name):
+    """`models--<owner>--faster-whisper-<size>` → `<size>`；不是 Whisper 缓存目录则 None。"""
+    if not dir_name.startswith("models--"):
+        return None
+    repo = dir_name.split("--")[-1]
+    prefix = "faster-whisper-"
+    if not repo.startswith(prefix) or len(repo) == len(prefix):
+        return None
+    return repo[len(prefix):]
+
+
+def _whisper_snapshot_dir(cache_dir):
+    """HF 缓存目录里可用的快照目录（必须含 model.bin）；没有则 None。"""
+    snaps_root = os.path.join(cache_dir, "snapshots")
+    if not os.path.isdir(snaps_root):
+        return None
+    names = []
+    try:  # refs/main 指向当前生效的提交，有就优先用它
+        with open(os.path.join(cache_dir, "refs", "main"), "r", encoding="utf-8") as fh:
+            ref = fh.read().strip()
+        if ref:
+            names.append(ref)
+    except OSError:
+        pass
+    try:
+        names.extend(sorted(os.listdir(snaps_root)))
+    except OSError:
+        return None
+    for name in names:
+        snap = os.path.join(snaps_root, name)
+        if os.path.exists(os.path.join(snap, "model.bin")):
+            return snap
+    return None
+
+
+def _resolve_whisper_target(model, model_root):
+    """把 Whisper 档位解析成 (加载目标, 实际档位)。
+
+    本地已有就直接用本地目录，免掉 faster-whisper 的联网查找。两种布局都认：
+      1) 扁平目录  <model_root>/<size>/model.bin
+      2) HF 缓存   <model_root>/models--<owner>--faster-whisper-<size>/snapshots/<hash>/model.bin
+         （faster-whisper 的 download_root 实际写出来的就是这个布局）
+    请求的档位不在本地缓存、但缓存里已有别的 Whisper 档位时，直接用缓存里的那个并提示一句：
+    再为了一个没下过的默认档位去联网，离线环境下整条听写都会失败。
+    """
+    flat = os.path.join(model_root, model)
+    if os.path.exists(os.path.join(flat, "model.bin")):
+        return flat, model
+
+    cached = {}
+    try:
+        entries = sorted(os.listdir(model_root))
+    except OSError:
+        entries = []
+    for entry in entries:
+        size = _whisper_cache_size(entry)
+        if size is None or size in cached:
+            continue
+        snap = _whisper_snapshot_dir(os.path.join(model_root, entry))
+        if snap:
+            cached[size] = snap
+
+    if model in cached:
+        return cached[model], model
+    if not cached:
+        return model, model
+
+    pick = next((s for s in _WHISPER_CACHE_PREFERENCE if s in cached), None)
+    if pick is None:
+        pick = sorted(cached)[0]
+    print(f"[听写] 本地没有 {model} 模型(缓存里只有 {sorted(cached)})，改用 {pick}",
+          file=sys.stderr)
+    return cached[pick], pick
+
+
 def analyze_lyrics(path, *, model="base", cache_dir=None):
     """歌词听写:4s 分轨取人声轨 + faster-whisper,只输出「可信段」。
 
@@ -2021,10 +2100,10 @@ def analyze_lyrics(path, *, model="base", cache_dir=None):
     if SAMPLE_RATE != 16000:
         mono = librosa.resample(mono, orig_sr=SAMPLE_RATE, target_sr=16000)
 
-    local_model = os.path.join(_model_root, model)
-    target = local_model if os.path.exists(os.path.join(local_model, "model.bin")) else model
+    target, model = _resolve_whisper_target(model, _model_root)
     try:
-        print(f"[听写] 加载 Whisper {model}(首次会下载模型)...", file=sys.stderr)
+        _where = "本地缓存" if target != model else "首次会下载模型"
+        print(f"[听写] 加载 Whisper {model}({_where})...", file=sys.stderr)
         wm = WhisperModel(target, device="cpu", compute_type="int8",
                           download_root=_model_root)
         # 先探测语言，再决定用哪种语言解码。两条都要，缺一不可：
@@ -2165,8 +2244,7 @@ def quick_transcribe(y, sr, model="tiny", max_lines=4):
         from faster_whisper import WhisperModel
         _root = (os.path.join(_data, "whisper") if _data
                  else os.path.join(_script_dir, "whisper"))
-        lw = os.path.join(_root, model)
-        target = lw if os.path.exists(os.path.join(lw, "model.bin")) else model
+        target, model = _resolve_whisper_target(model, _root)
         wm = WhisperModel(target, device="cpu", compute_type="int8",
                           download_root=_root)
         if DEMUCS_SR != 16000:
